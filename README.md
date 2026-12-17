@@ -57,17 +57,20 @@ Tested on a UCG-Fiber, UniFi OS 6.1.11 (Debian 13, kernel 5.4, ipq9574).
 | Persistence | The root overlay's upper layer (`/mnt/.rwfs/data`) survives firmware updates, so a unit in `/etc/systemd/system` plus files in `/data` persist. |
 | Prefix injection | **Works.** Run `/usr/share/ubios-udapi-server/ubios-odhcp6c-script <wan-if> updated` with every odhcp6c variable set (`PREFIXES`, `ADDRESSES`, `RA_MTU`, `AFTR`, `RDNSS`, `DOMAINS`, `SNTP_IP`, `SNTP_FQDN`, `RA_ADDRESSES`, `RA_ROUTES`, `RA_HOPLIMIT`, `SERVER`, `CER`, `PASSTHRU`; empty if unused). udapi rejects the update if a key is missing. With state `bound` it assigned the WAN address but did not distribute the prefix; `updated` did both. A PD-enabled LAN then got a /64, RAs went out, and clients configured SLAAC addresses. |
 | Latency over 6rd | 9–13 ms to Cloudflare, Quad9 and Fastly, vs 39–43 ms over IPv4. |
-| **Bulk IPv6 traffic** | **Broken.** TCP downloads stall after roughly 25 KB on every CDN tried. On the `sit` device, `Ip6InTruncatedPkts` and `Ip6InHdrErrors` together reach about half of received packets. Inbound protocol-41 packets never appear in tcpdump (on the WAN interface, its parent switch interface, or `any`), nor in iptables `INPUT` counters, yet they reach the `sit` device. This holds even with ECM acceleration stopped (`front_end_ipv4_stop`, `defunct_all`). While the flow is accelerated, SFE counts `NOT_SUPPORT_6RD` exceptions. GRO on/off and tunnel MTU 1480/1420 made no difference. Suspected cause: the QCA NSS receive path, not yet confirmed. |
-| **UniFi side effect** | Once a LAN has an IPv6 prefix, UniFi renders the management-access firewall policy into the **IPv4** table with an IPv6-only address set, which is empty there. All IPv4 access to the gateway's web UI and SSH from that LAN is then dropped. Recover over an SSH session that originates on the gateway, e.g. a local port forward to `127.0.0.1:443`. |
+| **Bulk IPv6 traffic** | **Broken.** TCP downloads stall after roughly 25 KB on every CDN tried, reproducible from the gateway itself with no LAN involved. Some packets are handed to IPv6 **with the outer IPv4 header still attached**, and that header has been edited the way a router edits a forwarded IPv6 packet: byte 0 becomes `0x60`, the flow-label bits come from the inner header, and bytes 6–7 carry the inner next-header/hop limit minus one. IPv6 then drops them as truncated (`Ip6InTruncatedPkts`) or malformed (`Ip6InHdrErrors`), anywhere from about 30% to 75% of received packets. The wire is clean: outer and inner lengths agree on every packet captured on the WAN. Ruled out: ECM/SFE acceleration (stopped before the tunnel's first packet, every packet then traverses iptables, still corrupted), GRO on the tunnel, the WAN VLAN device and `switch0`, tunnel MTU 1480/1420, and 6rd mode itself (a plain point-to-point 6in4 `sit` to the relay corrupts the same way). While accelerated, inbound protocol 41 bypasses tcpdump and iptables entirely and SFE counts `NOT_SUPPORT_6RD` exceptions. The kernel has no ftrace/kprobes, so the exact function is unconfirmed; the corruption is somewhere in this vendor kernel's IPv6-in-IPv4 receive path. |
+| **UniFi firewall bug** | Setting a LAN's IPv6 to **Prefix Delegation** is enough, with no prefix present and nothing injected. Firewall policies that match that network as a *network object* with IP version *Both* are rendered into the **IPv4** table using the network's IPv6-only set (`ALL_NETv6_<bridge>`), which is empty for IPv4. *Match opposite* ("not network X") rules then match everyone, and positive matches match no one. A common setup, "block everyone except network X from the gateway's web UI / SSH", locks every LAN out of the gateway. A static IPv6 subnet on the same LAN does not trigger it. Recovery: an SSH local port forward to `127.0.0.1:443` on the gateway (the connection originates on the gateway, so the policy doesn't apply). Workaround: express such policies with IP-address sources, or split them into IPv4-only and IPv6-only policies. |
+| Upstream native IPv6 elsewhere | A T-Mobile 5G gateway on a secondary WAN gives a /64 by RA plus an IA_NA address but **no prefix delegation**. The full environment odhcp6c passes to the hook also includes `RA_REACHABLE`, `RA_RETRANSMIT`, `RA_DOMAINS` and `RA_DNS`. |
 | Zone sets | `UBIOS6LAN_subnets` stayed empty after the injected PD. Unsolicited inbound was still dropped (it falls through to WAN→WAN, which drops new connections). With more than one IPv6 LAN, inter-VLAN IPv6 would likely be classed as LAN→WAN and allowed. |
 
 ## Open questions
 
-- Where inbound protocol-41 traffic is consumed on the ipq9574 and why it
-  arrives truncated, and whether a sysfs/debugfs switch can route it through
-  the normal stack.
-- Whether the management-access bug also hits with real DHCPv6-PD, or only
-  with an injected prefix.
+- Which function in the receive path applies IPv6 forwarding edits at the
+  outer header offset. Needs a kernel with tracing, or reading the vendor
+  kernel source (Ubiquiti publishes GPL tarballs).
+- Whether a different decapsulation path avoids it: a tc/eBPF ingress program
+  on the WAN (`CONFIG_BPF_SYSCALL=y`), or a small userspace forwarder
+  (raw protocol-41 socket to a TUN device). Both trade the "dead simple" goal
+  for working bulk traffic.
 - Whether `CAP_NET_ADMIN` alone is enough to call the udapi hook, or the
   socket needs root.
 
